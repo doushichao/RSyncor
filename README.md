@@ -73,8 +73,11 @@ publishes assets for macOS arm64, macOS x86_64, and Linux x86_64.
 
 Configuration is stored outside the repository:
 
-- macOS: `~/.config/rsyncor/config.yaml`
-- Linux: `~/.config/rsyncor/config.yaml`
+- Installed / bundled app: `~/.config/rsyncor/config.yaml`
+- Development builds (`cargo run`, binaries under `target/`):
+  `~/.config/rsyncor/config.dev.yaml`
+- Override either with `RSYNCOR_CONFIG=/path/to/config.yaml`; force development
+  mode with `RSYNCOR_DEV=1`.
 
 Logs are written to:
 

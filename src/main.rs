@@ -6,6 +6,7 @@ mod sync;
 mod theme;
 
 use app::AppView;
+use config::AppConfig;
 use gpui_kit::component::*;
 use gpui_kit::*;
 use icons::AppAssets;
@@ -14,8 +15,9 @@ fn main() {
     logger::init();
     logger::install_panic_hook();
     logger::info(&format!(
-        "RSyncor {} starting (log dir: {})",
+        "RSyncor {} starting (config: {}, log dir: {})",
         env!("CARGO_PKG_VERSION"),
+        AppConfig::config_path().display(),
         logger::log_dir().display()
     ));
 

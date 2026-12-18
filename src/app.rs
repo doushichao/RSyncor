@@ -6,7 +6,7 @@ use gpui_kit::component::input::{
     Editor, EditorState, GutterStyle, Input, InputEvent, InputState, Textarea, TextareaState,
 };
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{ScrollableElement, ScrollbarMode};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::{Theme, ThemeMode};
@@ -42,6 +42,7 @@ pub struct AppView {
     show_deleted: Arc<Mutex<bool>>,
     diff_state: Option<Entity<DiffState>>,
     diff_plain_text: Option<String>,
+    diff_soft_wrap: bool,
     output_editor_state: Option<Entity<EditorState>>,
     bwlimit_input_state: Option<Entity<InputState>>,
     extra_args_input_state: Option<Entity<InputState>>,
@@ -88,6 +89,7 @@ impl AppView {
             show_deleted: Arc::new(Mutex::new(true)),
             diff_state: None,
             diff_plain_text: None,
+            diff_soft_wrap: true,
             output_editor_state: None,
             bwlimit_input_state: None,
             extra_args_input_state: None,
@@ -290,7 +292,14 @@ impl Render for AppView {
         let main_area: AnyElement = if self.managing {
             self.render_manage_view(cx).into_any_element()
         } else {
-            let mut panels = h_resizable("main-panels").child(
+            // Panels are explicitly sized and fixed so neither the file list
+            // content nor the Diff content can change the split width. The
+            // divider drag still resizes them; a window resize resets the
+            // keyed splitter state with fresh widths for the new viewport.
+            let viewport_width = window.viewport_size().width;
+            let diff_width = (viewport_width - Pixels::from(600.)).max(Pixels::from(200.));
+            let split_id = format!("main-panels-{}", viewport_width.as_f32().round() as u32);
+            let mut panels = h_resizable(split_id).child(
                 resizable_panel()
                     .size(Pixels::from(220.))
                     .size_range(Pixels::from(180.)..Pixels::from(400.))
@@ -308,6 +317,7 @@ impl Render for AppView {
                     .child(
                         resizable_panel()
                             .size(Pixels::from(380.))
+                            .fixed()
                             .size_range(Pixels::from(220.)..Pixels::MAX)
                             .child(self.render_file_table(
                                 &filtered,
@@ -325,8 +335,9 @@ impl Render for AppView {
                     )
                     .child(
                         resizable_panel()
-                            .size(Pixels::from(380.))
-                            .size_range(Pixels::from(260.)..Pixels::MAX)
+                            .size(diff_width)
+                            .fixed()
+                            .size_range(Pixels::from(200.)..Pixels::MAX)
                             .child(self.render_diff_view(&diff_str, diff_loading, cx)),
                     );
             }
@@ -1888,6 +1899,8 @@ impl AppView {
 
         div()
             .v_flex()
+            .w_full()
+            .min_w_0()
             .flex_1()
             .when(has_compared, |d| {
                 d.child(
@@ -1951,150 +1964,131 @@ impl AppView {
                     empty_hint(Icon::new(IconName::Search), "Click Compare to scan", &theme)
                 }
             } else {
-                let changes_ref = changes.clone();
-                let diff_content_ref = diff_content.clone();
-                let diff_loading_ref = diff_loading.clone();
-                let logs_ref = logs.clone();
-                let config_ref = config.clone();
-                let server_checks_ref = server_checks.clone();
-                let diff_generation_ref = diff_generation.clone();
-                let entity_ref = entity.clone();
+                let rows: Vec<AnyElement> = (0..item_count)
+                    .map(|idx| {
+                        let items = filtered_arc.clone();
+                        let changes = changes.clone();
+                        let diff_content = diff_content.clone();
+                        let diff_loading = diff_loading.clone();
+                        let logs = logs.clone();
+                        let config = config.clone();
+                        let server_checks = server_checks.clone();
+                        let diff_generation = diff_generation.clone();
+                        let entity = entity.clone();
+                        let filename_for_diff =
+                            items.get(idx).map(|i| i.file.clone()).unwrap_or_default();
+                        let op_for_diff =
+                            items.get(idx).map(|i| i.op).unwrap_or(ChangeOp::Modified);
 
-                uniform_list("file-list", item_count, move |range, _window, cx| {
-                    let items = filtered_arc.clone();
-                    let changes = changes_ref.clone();
-                    let diff_content = diff_content_ref.clone();
-                    let diff_loading = diff_loading_ref.clone();
-                    let logs = logs_ref.clone();
-                    let config = config_ref.clone();
-                    let server_checks = server_checks_ref.clone();
-                    let diff_generation = diff_generation_ref.clone();
-                    let entity = entity_ref.clone();
-
-                    range
-                        .map(move |idx| {
-                            let items = items.clone();
-                            let changes = changes.clone();
-                            let diff_content = diff_content.clone();
-                            let diff_loading = diff_loading.clone();
-                            let logs = logs.clone();
-                            let config = config.clone();
-                            let server_checks = server_checks.clone();
-                            let diff_generation = diff_generation.clone();
-                            let entity = entity.clone();
-                            let filename_for_diff =
-                                items.get(idx).map(|i| i.file.clone()).unwrap_or_default();
-                            let op_for_diff =
-                                items.get(idx).map(|i| i.op).unwrap_or(ChangeOp::Modified);
-
-                            div()
-                                .id(format!("file-row-{}", idx))
-                                .h_flex()
-                                .w_full()
-                                .items_center()
-                                .gap_2()
-                                .px_3()
-                                .py_1()
-                                .cursor_pointer()
-                                .hover(|d| d.bg(cx.theme().accent.opacity(0.12)))
-                                .child(render_file_row_checkbox(
-                                    idx,
-                                    changes.clone(),
-                                    items.clone(),
-                                    entity.clone(),
-                                ))
-                                .child(render_file_row_icon(idx, items.clone(), cx))
-                                .child(render_file_row_name(idx, items.clone(), cx))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .h_flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap_2()
-                                        .child(render_file_row_dots(idx, items.clone(), cx))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .w(Pixels::from(36.))
-                                                .text_right()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(format!("#{}", idx + 1)),
-                                        ),
-                                )
-                                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                    let project = selected_project
-                                        .and_then(|i| config.projects.get(i).cloned());
-                                    let Some(project) = project else { return };
-                                    let servers: Vec<String> = project
-                                        .servers
-                                        .iter()
-                                        .filter(|s| {
-                                            server_checks
-                                                .lock()
-                                                .unwrap()
-                                                .iter()
-                                                .any(|(n, c)| n == *s && *c)
-                                        })
-                                        .cloned()
-                                        .collect();
-                                    let server = servers.first().cloned().unwrap_or_default();
-                                    if server.is_empty() {
-                                        return;
-                                    }
-                                    let file = filename_for_diff.clone();
-                                    let logs = logs.clone();
-                                    let diff_content = diff_content.clone();
-                                    let diff_loading = diff_loading.clone();
-                                    let diff_generation = diff_generation.clone();
-                                    let entity = entity.clone();
-                                    let generation = {
-                                        let mut g = diff_generation.lock().unwrap();
-                                        *g = g.wrapping_add(1);
-                                        *g
-                                    };
-                                    *diff_loading.lock().unwrap() = true;
-                                    *diff_content.lock().unwrap() = None;
-                                    if let Some(entity) = entity.upgrade() {
-                                        entity.update(cx, |this, cx| {
-                                            this.diff_state = None;
-                                            this.diff_plain_text = None;
-                                            this.last_diff_content = None;
-                                            cx.notify();
-                                        });
-                                    }
-                                    cx.spawn(async move |async_cx: &mut AsyncApp| {
-                                        let result = async_cx
-                                            .background_executor()
-                                            .spawn(async move {
-                                                run_diff(
-                                                    &file,
-                                                    op_for_diff,
-                                                    &project,
-                                                    &server,
-                                                    &logs,
-                                                )
-                                            })
-                                            .await;
-                                        let still_current =
-                                            *diff_generation.lock().unwrap() == generation;
-                                        if still_current {
-                                            *diff_content.lock().unwrap() = Some(result);
-                                            *diff_loading.lock().unwrap() = false;
-                                            if let Some(entity) = entity.upgrade() {
-                                                async_cx
-                                                    .update_entity(&entity, |_, cx| cx.notify());
-                                            }
-                                        }
+                        div()
+                            .id(format!("file-row-{}", idx))
+                            .h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_1()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(cx.theme().accent.opacity(0.12)))
+                            .child(render_file_row_checkbox(
+                                idx,
+                                changes.clone(),
+                                items.clone(),
+                                entity.clone(),
+                            ))
+                            .child(render_file_row_icon(idx, items.clone(), cx))
+                            .child(render_file_row_name(idx, items.clone(), cx))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(render_file_row_dots(idx, items.clone(), cx))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(Pixels::from(36.))
+                                            .text_right()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("#{}", idx + 1)),
+                                    ),
+                            )
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                let project =
+                                    selected_project.and_then(|i| config.projects.get(i).cloned());
+                                let Some(project) = project else { return };
+                                let servers: Vec<String> = project
+                                    .servers
+                                    .iter()
+                                    .filter(|s| {
+                                        server_checks
+                                            .lock()
+                                            .unwrap()
+                                            .iter()
+                                            .any(|(n, c)| n == *s && *c)
                                     })
-                                    .detach();
+                                    .cloned()
+                                    .collect();
+                                let server = servers.first().cloned().unwrap_or_default();
+                                if server.is_empty() {
+                                    return;
+                                }
+                                let file = filename_for_diff.clone();
+                                let logs = logs.clone();
+                                let diff_content = diff_content.clone();
+                                let diff_loading = diff_loading.clone();
+                                let diff_generation = diff_generation.clone();
+                                let entity = entity.clone();
+                                let generation = {
+                                    let mut g = diff_generation.lock().unwrap();
+                                    *g = g.wrapping_add(1);
+                                    *g
+                                };
+                                *diff_loading.lock().unwrap() = true;
+                                *diff_content.lock().unwrap() = None;
+                                if let Some(entity) = entity.upgrade() {
+                                    entity.update(cx, |this, cx| {
+                                        this.diff_state = None;
+                                        this.diff_plain_text = None;
+                                        this.last_diff_content = None;
+                                        cx.notify();
+                                    });
+                                }
+                                cx.spawn(async move |async_cx: &mut AsyncApp| {
+                                    let result = async_cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            run_diff(&file, op_for_diff, &project, &server, &logs)
+                                        })
+                                        .await;
+                                    let still_current =
+                                        *diff_generation.lock().unwrap() == generation;
+                                    if still_current {
+                                        *diff_content.lock().unwrap() = Some(result);
+                                        *diff_loading.lock().unwrap() = false;
+                                        if let Some(entity) = entity.upgrade() {
+                                            async_cx.update_entity(&entity, |_, cx| cx.notify());
+                                        }
+                                    }
                                 })
-                                .into_any_element()
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .flex_1()
-                .into_any_element()
+                                .detach();
+                            })
+                            .into_any_element()
+                    })
+                    .collect();
+                div()
+                    .id("file-list")
+                    .v_flex()
+                    .w_full()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .children(rows)
+                    .into_any_element()
             })
             .when(has_compared, |d| {
                 d.child(
@@ -2124,22 +2118,24 @@ fn render_file_row_checkbox(
     entity: gpui_kit::WeakEntity<AppView>,
 ) -> impl IntoElement {
     let selected = items.get(idx).map(|i| i.selected).unwrap_or(true);
-    Checkbox::new(format!("toggle-{}", idx))
-        .checked(selected)
-        .on_click(move |_: &bool, _: &mut Window, cx: &mut App| {
-            cx.stop_propagation();
-            if let Ok(mut changes) = changes.lock()
-                && let Some(item) = items.get(idx)
-            {
-                let f = item.file.clone();
-                if let Some(c) = changes.iter_mut().find(|c| c.file == f) {
-                    c.selected = !c.selected;
+    div().flex_none().child(
+        Checkbox::new(format!("toggle-{}", idx))
+            .checked(selected)
+            .on_click(move |_: &bool, _: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                if let Ok(mut changes) = changes.lock()
+                    && let Some(item) = items.get(idx)
+                {
+                    let f = item.file.clone();
+                    if let Some(c) = changes.iter_mut().find(|c| c.file == f) {
+                        c.selected = !c.selected;
+                    }
                 }
-            }
-            if let Some(entity) = entity.upgrade() {
-                entity.update(cx, |_, cx| cx.notify());
-            }
-        })
+                if let Some(entity) = entity.upgrade() {
+                    entity.update(cx, |_, cx| cx.notify());
+                }
+            }),
+    )
 }
 
 fn render_file_row_icon(idx: usize, items: Arc<Vec<ChangeItem>>, cx: &App) -> impl IntoElement {
@@ -2155,7 +2151,7 @@ fn render_file_row_icon(idx: usize, items: Arc<Vec<ChangeItem>>, cx: &App) -> im
             (color, item.op.icon())
         })
         .unwrap_or((theme.muted_foreground, Icon::new(AppIcon::Dot)));
-    div().text_color(op_color).child(icon)
+    div().flex_none().text_color(op_color).child(icon)
 }
 
 fn render_file_row_name(idx: usize, items: Arc<Vec<ChangeItem>>, cx: &App) -> impl IntoElement {
@@ -2164,8 +2160,10 @@ fn render_file_row_name(idx: usize, items: Arc<Vec<ChangeItem>>, cx: &App) -> im
     div()
         .flex_1()
         .min_w_0()
-        .text_color(theme.foreground)
+        .text_sm()
+        .line_height(rems(1.125))
         .whitespace_normal()
+        .text_color(theme.foreground)
         .child(filename)
         .into_any_element()
 }
@@ -2201,11 +2199,58 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let entity = cx.entity().downgrade();
+        let soft_wrap = self.diff_soft_wrap;
+        let header = div()
+            .h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("File Diff"),
+            )
+            .child(
+                Checkbox::new("diff-soft-wrap")
+                    .checked(soft_wrap)
+                    .label("Wrap lines")
+                    .on_click(move |checked: &bool, _: &mut Window, cx: &mut App| {
+                        let soft_wrap = *checked;
+                        if let Some(entity) = entity.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                if this.diff_soft_wrap == soft_wrap {
+                                    return;
+                                }
+                                this.diff_soft_wrap = soft_wrap;
+                                // Recreate the DiffState from the patch instead of
+                                // mutating an existing one in place: the component
+                                // does not reliably re-measure rows when only
+                                // `soft_wrap` changes, which made the diff blank or
+                                // unscrollable after toggling.
+                                this.diff_state = None;
+                                this.diff_plain_text = None;
+                                this.last_diff_content = None;
+                                cx.notify();
+                            });
+                        }
+                    }),
+            );
         div()
             .v_flex()
-            .size_full()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .border_l_1()
             .border_color(theme.border)
+            .child(header)
             .child(if diff_loading {
                 div()
                     .flex_1()
@@ -2232,20 +2277,32 @@ impl AppView {
                 div()
                     .id("diff-plain")
                     .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
                     .overflow_y_scroll()
+                    .when(!soft_wrap, |d| d.overflow_x_scroll())
                     .px_3()
                     .py_2()
                     .child(
                         div()
                             .text_color(theme.foreground)
-                            .whitespace_normal()
+                            .when(soft_wrap, |d| d.whitespace_normal())
+                            .when(!soft_wrap, |d| d.whitespace_nowrap())
                             .child(text.clone()),
                     )
                     .into_any_element()
             } else if let Some(diff) = self.diff_state.as_ref() {
+                let mut diff_view = Diff::new(diff).soft_wrap(soft_wrap).size_full();
+                if !soft_wrap {
+                    diff_view = diff_view.horizontal_scrollbar_mode(ScrollbarMode::Always);
+                }
                 div()
                     .flex_1()
-                    .child(Diff::new(diff).size_full())
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(diff_view)
                     .into_any_element()
             } else {
                 empty_hint(

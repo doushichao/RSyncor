@@ -2,10 +2,11 @@ use crate::logger;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const CONFIG_DIR: &str = ".config/rsyncor";
 const CONFIG_FILE: &str = "config.yaml";
+const DEV_CONFIG_FILE: &str = "config.dev.yaml";
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct AppConfig {
@@ -94,9 +95,56 @@ pub struct ProjectConfig {
     pub rsync: RsyncOptions,
 }
 
+fn config_path_for(home: &Path, dev: bool) -> PathBuf {
+    home.join(CONFIG_DIR)
+        .join(if dev { DEV_CONFIG_FILE } else { CONFIG_FILE })
+}
+
+/// Installed/bundled builds use `config.yaml`; `cargo run`/`cargo build`
+/// binaries (under `target/{debug,release}`) use a separate `config.dev.yaml`
+/// so development never touches the installed app's projects.
+fn is_dev_build() -> bool {
+    if env::var("RSYNCOR_DEV")
+        .map(|value| matches!(value.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let Ok(exe) = env::current_exe() else {
+        return cfg!(debug_assertions);
+    };
+    let path = exe.to_string_lossy();
+    if path.contains(".app/Contents/MacOS/") {
+        return false;
+    }
+    let mut components = exe.components();
+    while let Some(component) = components.next() {
+        if component.as_os_str() == "target"
+            && components
+                .as_path()
+                .components()
+                .next()
+                .is_some_and(|next| matches!(next.as_os_str().to_str(), Some("debug" | "release")))
+        {
+            return true;
+        }
+    }
+    cfg!(debug_assertions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_and_dev_config_paths_are_separate() {
+        let home = PathBuf::from("/home/tester");
+        let installed = config_path_for(&home, false);
+        let dev = config_path_for(&home, true);
+        assert_eq!(installed, home.join(".config/rsyncor/config.yaml"));
+        assert_eq!(dev, home.join(".config/rsyncor/config.dev.yaml"));
+        assert_ne!(installed, dev);
+    }
 
     #[test]
     fn projects_json_round_trip_and_shapes() {
@@ -270,9 +318,15 @@ impl AppConfig {
         }
     }
 
-    fn config_path() -> PathBuf {
+    pub fn config_path() -> PathBuf {
+        if let Ok(override_path) = env::var("RSYNCOR_CONFIG") {
+            let trimmed = override_path.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
         let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home).join(CONFIG_DIR).join(CONFIG_FILE)
+        config_path_for(&PathBuf::from(home), is_dev_build())
     }
 
     pub fn add_project(&mut self, project: ProjectConfig) {
