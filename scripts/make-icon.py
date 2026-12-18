@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Generate the macOS app icon (icons/AppIcon.icns) from scratch using Pillow.
+"""Generate the macOS app icon (icons/AppIcon.icns) from the cloud-sync logo.
 
 Run from the project root: python3 scripts/make-icon.py
-Requires Pillow (python3 -m pip install pillow).
+Requires Pillow and macOS qlmanage/iconutil.
 """
 
-import math
 import os
 import shutil
 import subprocess
@@ -17,76 +16,58 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_ICNS = os.path.join(ROOT, "icons", "AppIcon.icns")
 PREVIEW = os.path.join(ROOT, "icons", "AppIcon-1024.png")
 
-# Work at 2x for smooth anti-aliased edges, then downsample to 1024.
-S = 2048
-TOP = (37, 99, 235)      # #2563EB
-BOTTOM = (8, 145, 178)   # #0891B2
-INSET = 128
-RADIUS = 450
+CLOUD_SYNC_PATHS = """
+  <path d="m17 18-1.535 1.605a5 5 0 0 1-8-1.5"/>
+  <path d="M17 22v-4h-4"/>
+  <path d="M20.996 15.251A4.5 4.5 0 0 0 17.495 8h-1.79a7 7 0 1 0-12.709 5.607"/>
+  <path d="M7 10v4h4"/>
+  <path d="m7 14 1.535-1.605a5 5 0 0 1 8 1.5"/>
+"""
+
+ICON_SVG = f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2563EB"/>
+      <stop offset="1" stop-color="#0891B2"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="220" fill="url(#bg)"/>
+  <g transform="translate(178 154) scale(28)" fill="none" stroke="#FFFFFF"
+     stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+{CLOUD_SYNC_PATHS}
+  </g>
+</svg>
+"""
 
 
-def make_master() -> Image.Image:
-    # Diagonal gradient background.
-    grad = Image.new("RGB", (S, S))
-    px = grad.load()
-    for y in range(S):
-        for x in range(S):
-            t = (x + y) / (2 * (S - 1))
-            px[x, y] = tuple(
-                round(TOP[i] * (1 - t) + BOTTOM[i] * t) for i in range(3)
-            )
+def render_master() -> Image.Image:
+    tmpdir = tempfile.mkdtemp(prefix="rsyncor-icon-src-")
+    try:
+        svg_path = os.path.join(tmpdir, "app-icon.svg")
+        with open(svg_path, "w", encoding="utf-8") as fh:
+            fh.write(ICON_SVG)
+        subprocess.run(
+            ["qlmanage", "-t", "-s", "1024", "-o", tmpdir, svg_path],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        rendered = Image.open(os.path.join(tmpdir, "app-icon.svg.png")).convert("RGBA")
+        if rendered.size != (1024, 1024):
+            rendered = rendered.resize((1024, 1024), Image.LANCZOS)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
-    mask = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(mask).rounded_rectangle(
-        [INSET, INSET, S - INSET, S - INSET], radius=RADIUS, fill=255
-    )
-
-    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    img.paste(grad, (0, 0), mask)
-    draw = ImageDraw.Draw(img)
-
-    cx = cy = S // 2
-    box = 640 * (S / 1024)
-    off = (S - box) / 2
-    scale = box / 24
-    stroke = round(2.4 * scale)
-    white = (255, 255, 255, 255)
-
-    def pt(u: float, v: float):
-        return (off + u * scale, off + v * scale)
-
-    def dot(p):
-        r = stroke / 2
-        draw.ellipse([p[0] - r, p[1] - r, p[0] + r, p[1] + r], fill=white)
-
-    def line(points):
-        draw.line(points, fill=white, width=stroke, joint="curve")
-
-    def arc(radius_units: float, start_deg: float, end_deg: float):
-        radius = radius_units * scale
-        c = pt(12, 12)
-        bbox = [c[0] - radius, c[1] - radius, c[0] + radius, c[1] + radius]
-        draw.arc(bbox, start=start_deg, end=end_deg, fill=white, width=stroke)
-
-    # Same refresh-cw geometry as icons/logo.svg, drawn in white.
-    # Top arrow.
-    arc(9.0, 180, 320)
-    top_join = pt(12 + 9 * math.cos(math.radians(320)), 12 + 9 * math.sin(math.radians(320)))
-    dot(top_join)
-    line([top_join, pt(21, 8)])
-    line([pt(21, 3), pt(21, 8), pt(16, 8)])
-    # Bottom arrow.
-    arc(9.0, 0, 140)
-    bottom_join = pt(12 + 9 * math.cos(math.radians(140)), 12 + 9 * math.sin(math.radians(140)))
-    dot(bottom_join)
-    line([bottom_join, pt(3, 16)])
-    line([pt(8, 16), pt(3, 16), pt(3, 21)])
-
-    return img.resize((1024, 1024), Image.LANCZOS)
+    # qlmanage composites SVGs onto white; restore transparency outside the squircle.
+    mask = Image.new("L", (1024, 1024), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([64, 64, 960, 960], radius=220, fill=255)
+    out = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
+    out.paste(rendered, (0, 0), mask)
+    return out
 
 
 def main():
-    master = make_master()
+    master = render_master()
     master.save(PREVIEW)
 
     iconset = tempfile.mkdtemp(prefix="rsyncor-icon-", suffix=".iconset")
