@@ -153,15 +153,18 @@ if command -v diskutil >/dev/null 2>&1 && diskutil image create from --help >/de
     cp -R "${APP}" "${STAGE}/"
     ln -s /Applications "${STAGE}/Applications"
     DMG_LOG="$(mktemp "${TMPDIR:-/tmp}/rsyncor-dmg-log.XXXXXX")"
-    if ! diskutil image create from --format UDZO --volumeName "${APP_NAME}" "${STAGE}" "${DMG}" >"${DMG_LOG}" 2>&1; then
-        cat "${DMG_LOG}" >&2
+    if diskutil image create from --format UDZO --volumeName "${APP_NAME}" "${STAGE}" "${DMG}" >"${DMG_LOG}" 2>&1; then
         rm -f "${DMG_LOG}"
-        exit 1
+        rm -rf "${STAGE}"
+        trap - EXIT
+    else
+        cat "${DMG_LOG}" >&2
+        rm -f "${DMG_LOG}" "${DMG}"
+        rm -rf "${STAGE}"
+        trap - EXIT
     fi
-    rm -f "${DMG_LOG}"
-    rm -rf "${STAGE}"
-    trap - EXIT
-elif command -v hdiutil >/dev/null 2>&1; then
+fi
+if [[ ! -f "${DMG}" ]] && command -v hdiutil >/dev/null 2>&1; then
     STAGE="$(mktemp -d "${TMPDIR:-/tmp}/rsyncor-dmg.XXXXXX")"
     trap 'rm -rf "${STAGE}"' EXIT
     cp -R "${APP}" "${STAGE}/"
@@ -169,6 +172,10 @@ elif command -v hdiutil >/dev/null 2>&1; then
     hdiutil create -volname "${APP_NAME}" -srcfolder "${STAGE}" -ov -format UDZO "${DMG}" >/dev/null
     rm -rf "${STAGE}"
     trap - EXIT
+fi
+if [[ ! -f "${DMG}" ]]; then
+    echo "error: could not create dmg (need diskutil or hdiutil)" >&2
+    exit 1
 fi
 
 echo "Built:"
