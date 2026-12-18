@@ -1,6 +1,6 @@
-use gpui_kit::component::icon_named;
 use gpui_kit::component::Icon;
 use gpui_kit::component::IconNamed;
+use gpui_kit::component::icon_named;
 use gpui_kit::*;
 use rust_embed::RustEmbed;
 use std::borrow::Cow;
