@@ -149,7 +149,7 @@ pub fn run_dry_run(
                 all_items.push(ChangeItem {
                     op,
                     file,
-                    selected: true,
+                    selected: false,
                     server_status: vec![(server.clone(), true)],
                 });
             }

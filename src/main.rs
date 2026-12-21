@@ -27,13 +27,34 @@ fn main() {
         gpui_kit::init(cx);
         theme::apply(cx);
 
+        // Center the initial window on the primary display's visible area
+        // (origin 0,0 would pin it to the top-left corner).
+        let width = 1200.;
+        let height = 800.;
+        let origin = cx
+            .primary_display()
+            .map(|display| {
+                let visible = display.visible_bounds();
+                let x = (visible.origin.x.as_f32()
+                    + (visible.size.width.as_f32() - width).max(0.) / 2.)
+                    .max(visible.origin.x.as_f32());
+                let y = (visible.origin.y.as_f32()
+                    + (visible.size.height.as_f32() - height).max(0.) / 2.)
+                    .max(visible.origin.y.as_f32());
+                Point {
+                    x: Pixels::from(x),
+                    y: Pixels::from(y),
+                }
+            })
+            .unwrap_or_default();
+
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
+                    origin,
                     size: gpui_kit::Size {
-                        width: Pixels::from(1200.),
-                        height: Pixels::from(800.),
+                        width: Pixels::from(width),
+                        height: Pixels::from(height),
                     },
                 })),
                 window_min_size: Some(gpui_kit::Size {

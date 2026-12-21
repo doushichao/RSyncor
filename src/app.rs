@@ -1068,10 +1068,11 @@ impl AppView {
         let selected_project = self.selected_project;
         let config = self.config.clone();
         let server_checks = self.server_checks.clone();
-        let scan_generation = self.scan_generation.clone();
         let cancel_request = self.cancel_request.clone();
+        // When every change is selected, Sync Selected behaves exactly like Sync All.
+        let sync_all_handler = self.make_sync_all_handler(cx);
 
-        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+        move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
             let project = selected_project.and_then(|i| config.projects.get(i).cloned());
             let Some(project) = project else { return };
 
@@ -1089,26 +1090,21 @@ impl AppView {
             }
 
             let total = changes.lock().unwrap().len();
-            let all_selected = selected_items.len() == total;
+            if selected_items.len() == total {
+                sync_all_handler(ev, window, cx);
+                return;
+            }
             let args = project.rsync.args();
-            let description = if all_selected {
-                format!(
-                    "Sync all {} changes in \"{}\" to the checked servers?",
-                    total, project.name
-                )
-            } else {
-                format!(
-                    "Sync {} selected change(s) in \"{}\" to the checked servers?",
-                    selected_items.len(),
-                    project.name
-                )
-            };
+            let description = format!(
+                "Sync {} selected change(s) in \"{}\" to the checked servers?",
+                selected_items.len(),
+                project.name
+            );
 
             let syncing = syncing.clone();
             let logs = logs.clone();
             let entity = entity.clone();
             let server_checks = server_checks.clone();
-            let scan_generation = scan_generation.clone();
             let cancel_request = cancel_request.clone();
 
             window.open_alert_dialog(cx, move |alert, _, _| {
@@ -1120,7 +1116,6 @@ impl AppView {
                 let logs = logs.clone();
                 let entity = entity.clone();
                 let server_checks = server_checks.clone();
-                let scan_generation = scan_generation.clone();
                 let cancel_request = cancel_request.clone();
 
                 alert
@@ -1151,76 +1146,34 @@ impl AppView {
                         let entity = entity.clone();
                         let project = project.clone();
                         let args = args.clone();
-                        let scan_token = *scan_generation.lock().unwrap();
-                        let scan_generation_finish = scan_generation.clone();
-                        if all_selected {
-                            let timeout_secs = project.rsync.timeout_secs;
-                            let cancel_for_run = cancel_request.clone();
-                            let cancel_task = cancel_request.clone();
-                            cx.spawn(async move |async_cx: &mut AsyncApp| {
-                                let report = async_cx
-                                    .background_executor()
-                                    .spawn(async move {
-                                        run_sync_all(
-                                            &project,
-                                            &servers,
-                                            &args,
-                                            &logs,
-                                            timeout_secs,
-                                            cancel_for_run.as_ref(),
-                                        )
-                                    })
-                                    .await;
-                                *syncing.lock().unwrap() = false;
-                                cancel_task.store(false, Ordering::SeqCst);
-                                let still_current =
-                                    *scan_generation_finish.lock().unwrap() == scan_token;
-                                if let Some(entity) = entity.upgrade() {
-                                    async_cx.update_entity(&entity, |this, cx| {
-                                        if still_current && report.is_completed() {
-                                            this.clear_comparison_results();
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                            })
-                            .detach();
-                        } else {
-                            let selected_items = selected_items.clone();
-                            let scan_generation_finish = scan_generation.clone();
-                            let timeout_secs = project.rsync.timeout_secs;
-                            let cancel_for_run = cancel_request.clone();
-                            let cancel_task = cancel_request.clone();
-                            cx.spawn(async move |async_cx: &mut AsyncApp| {
-                                let report = async_cx
-                                    .background_executor()
-                                    .spawn(async move {
-                                        run_sync(
-                                            &project,
-                                            &selected_items,
-                                            &servers,
-                                            &args,
-                                            &logs,
-                                            timeout_secs,
-                                            cancel_for_run.as_ref(),
-                                        )
-                                    })
-                                    .await;
-                                *syncing.lock().unwrap() = false;
-                                cancel_task.store(false, Ordering::SeqCst);
-                                let still_current =
-                                    *scan_generation_finish.lock().unwrap() == scan_token;
-                                if let Some(entity) = entity.upgrade() {
-                                    async_cx.update_entity(&entity, |this, cx| {
-                                        if still_current && report.is_completed() {
-                                            this.clear_comparison_results();
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                            })
-                            .detach();
-                        }
+                        // Sync Selected (partial) keeps the comparison results after the
+                        // run so the user can still review the list and re-sync.
+                        let selected_items = selected_items.clone();
+                        let timeout_secs = project.rsync.timeout_secs;
+                        let cancel_for_run = cancel_request.clone();
+                        let cancel_task = cancel_request.clone();
+                        cx.spawn(async move |async_cx: &mut AsyncApp| {
+                            let _ = async_cx
+                                .background_executor()
+                                .spawn(async move {
+                                    run_sync(
+                                        &project,
+                                        &selected_items,
+                                        &servers,
+                                        &args,
+                                        &logs,
+                                        timeout_secs,
+                                        cancel_for_run.as_ref(),
+                                    )
+                                })
+                                .await;
+                            *syncing.lock().unwrap() = false;
+                            cancel_task.store(false, Ordering::SeqCst);
+                            if let Some(entity) = entity.upgrade() {
+                                async_cx.update_entity(&entity, |_, cx| cx.notify());
+                            }
+                        })
+                        .detach();
                         true
                     })
             });
@@ -2034,6 +1987,13 @@ impl AppView {
                         .gap_2()
                         .px_3()
                         .py_1()
+                        .child(render_select_all_checkbox(
+                            selected_count,
+                            total_count,
+                            changes.clone(),
+                            entity.clone(),
+                        ))
+                        .child(div().flex_1())
                         .child(filter_chip(
                             "added",
                             Icon::new(IconName::Plus),
@@ -2235,13 +2195,40 @@ impl AppView {
 
 // ── File Row Helpers ─────────────────────────────────────────────
 
+/// Header-level checkbox above the file list: toggles selection of every
+/// change item (all / none), with an indeterminate state for partial selection.
+fn render_select_all_checkbox(
+    selected_count: usize,
+    total_count: usize,
+    changes: Arc<Mutex<Vec<ChangeItem>>>,
+    entity: gpui_kit::WeakEntity<AppView>,
+) -> impl IntoElement {
+    let all_selected = total_count > 0 && selected_count == total_count;
+    let partially_selected = selected_count > 0 && selected_count < total_count;
+    div().flex_none().child(
+        Checkbox::new("select-all")
+            .checked(all_selected)
+            .indeterminate(partially_selected)
+            .on_click(move |checked: &bool, _: &mut Window, cx: &mut App| {
+                if let Ok(mut changes) = changes.lock() {
+                    for c in changes.iter_mut() {
+                        c.selected = *checked;
+                    }
+                }
+                if let Some(entity) = entity.upgrade() {
+                    entity.update(cx, |_, cx| cx.notify());
+                }
+            }),
+    )
+}
+
 fn render_file_row_checkbox(
     idx: usize,
     changes: Arc<Mutex<Vec<ChangeItem>>>,
     items: Arc<Vec<ChangeItem>>,
     entity: gpui_kit::WeakEntity<AppView>,
 ) -> impl IntoElement {
-    let selected = items.get(idx).map(|i| i.selected).unwrap_or(true);
+    let selected = items.get(idx).map(|i| i.selected).unwrap_or(false);
     div().flex_none().child(
         Checkbox::new(format!("toggle-{}", idx))
             .checked(selected)
