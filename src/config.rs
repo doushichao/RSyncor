@@ -7,6 +7,11 @@ use std::path::{Path, PathBuf};
 const CONFIG_DIR: &str = ".config/rsyncor";
 const CONFIG_FILE: &str = "config.yaml";
 const DEV_CONFIG_FILE: &str = "config.dev.yaml";
+pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+
+fn default_timeout_secs() -> u64 {
+    DEFAULT_TIMEOUT_SECS
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct AppConfig {
@@ -14,7 +19,7 @@ pub struct AppConfig {
     pub projects: Vec<ProjectConfig>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct RsyncOptions {
     #[serde(default)]
     pub delete: bool,
@@ -25,6 +30,21 @@ pub struct RsyncOptions {
     /// Ignore patterns, one per line in the UI, passed as `--exclude=<pattern>`.
     #[serde(default)]
     pub ignore_files: Vec<String>,
+    /// Abort a running rsync process after this many seconds.
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for RsyncOptions {
+    fn default() -> Self {
+        Self {
+            delete: false,
+            bwlimit: None,
+            extra_args: String::new(),
+            ignore_files: Vec::new(),
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+        }
+    }
 }
 
 impl RsyncOptions {
@@ -78,6 +98,9 @@ impl RsyncOptions {
             count += 1;
         }
         if !self.ignore_patterns().is_empty() {
+            count += 1;
+        }
+        if self.timeout_secs != DEFAULT_TIMEOUT_SECS {
             count += 1;
         }
         count
@@ -158,6 +181,7 @@ mod tests {
                 bwlimit: Some(500),
                 extra_args: "--partial".to_string(),
                 ignore_files: vec!["*.log".to_string(), "node_modules/".to_string()],
+                timeout_secs: 120,
             },
         }];
         let json = AppConfig::export_projects_json(&projects);
@@ -181,6 +205,16 @@ mod tests {
         assert!(AppConfig::projects_from_json("[]").is_err());
         assert!(AppConfig::projects_from_json("not json").is_err());
         assert!(AppConfig::projects_from_json(r#"[{"local":"/l","remote":"/r"}]"#).is_err());
+    }
+
+    #[test]
+    fn rsync_options_timeout_defaults_to_120() {
+        assert_eq!(RsyncOptions::default().timeout_secs, 120);
+        let old_yaml: RsyncOptions = serde_yaml::from_str("delete: false\n").unwrap();
+        assert_eq!(old_yaml.timeout_secs, 120);
+        let explicit: RsyncOptions = serde_yaml::from_str("timeout_secs: 45\n").unwrap();
+        assert_eq!(explicit.timeout_secs, 45);
+        assert_eq!(explicit.active_count(), 1);
     }
 }
 

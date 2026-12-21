@@ -1,10 +1,13 @@
-use crate::config::ProjectConfig;
+use crate::config::{DEFAULT_TIMEOUT_SECS, ProjectConfig};
 use crate::logger;
 use gpui_kit::component::{Icon, IconName};
 use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeOp {
@@ -40,34 +43,69 @@ pub struct LogEntry {
 
 pub type SharedLogs = Arc<Mutex<Vec<LogEntry>>>;
 
+/// Why a run stopped early, if it did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunReport {
+    pub cancelled: bool,
+    pub timed_out: bool,
+}
+
+impl RunReport {
+    pub fn is_completed(&self) -> bool {
+        !self.cancelled && !self.timed_out
+    }
+}
+
 pub fn run_dry_run(
     project: &ProjectConfig,
     servers: &[String],
     extra_args: &str,
     logs: &SharedLogs,
-) -> Vec<ChangeItem> {
+    timeout_secs: u64,
+    cancel: &AtomicBool,
+) -> (Vec<ChangeItem>, RunReport) {
     let mut all_items: Vec<ChangeItem> = Vec::new();
+    let mut report = RunReport::default();
 
     log_info(logs, "Starting dry-run comparison...");
 
     for server in servers {
+        if cancel.load(Ordering::SeqCst) {
+            log_warn(logs, "Dry-run cancelled by user.");
+            report.cancelled = true;
+            break;
+        }
         log_separator(logs, &format!("Server: {}", server));
 
-        let mut cmd = build_dry_run_command(project, server, extra_args);
+        let cmd = build_dry_run_command(project, server, extra_args);
 
         log_command(logs, &cmd_to_string(&cmd));
 
-        let stdout = match cmd.output() {
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = match execute_command(cmd, timeout_secs, cancel) {
+            CommandOutcome::Completed { stdout, stderr } => {
                 if !stderr.is_empty() {
                     log_error(logs, &format!("rsync stderr: {}", stderr));
                 }
-                String::from_utf8_lossy(&output.stdout).to_string()
+                stdout
             }
-            Err(e) => {
+            CommandOutcome::SpawnFailed(e) => {
                 log_error(logs, &format!("Failed to execute rsync: {}", e));
                 continue;
+            }
+            CommandOutcome::Cancelled => {
+                log_warn(logs, "Dry-run cancelled by user.");
+                report.cancelled = true;
+                break;
+            }
+            CommandOutcome::TimedOut {
+                timeout_secs: limit,
+            } => {
+                log_error(
+                    logs,
+                    &format!("rsync timed out after {} seconds on {}.", limit, server),
+                );
+                report.timed_out = true;
+                break;
             }
         };
 
@@ -134,12 +172,14 @@ pub fn run_dry_run(
         b_is_dir.cmp(&a_is_dir).then_with(|| a.file.cmp(&b.file))
     });
 
-    log_info(
-        logs,
-        &format!("Dry-run completed. {} changes found.", all_items.len()),
-    );
+    if report.is_completed() {
+        log_info(
+            logs,
+            &format!("Dry-run completed. {} changes found.", all_items.len()),
+        );
+    }
 
-    all_items
+    (all_items, report)
 }
 
 pub fn run_sync(
@@ -148,20 +188,26 @@ pub fn run_sync(
     servers: &[String],
     extra_args: &str,
     logs: &SharedLogs,
-) {
+    timeout_secs: u64,
+    cancel: &AtomicBool,
+) -> RunReport {
+    let mut report = RunReport::default();
     log_info(logs, "Starting sync...");
 
     for server in servers {
+        if cancel.load(Ordering::SeqCst) {
+            log_warn(logs, "Sync cancelled by user.");
+            report.cancelled = true;
+            break;
+        }
         log_separator(logs, &format!("Server: {}", server));
 
-        let mut cmd = build_sync_command(project, items, server, extra_args);
+        let cmd = build_sync_command(project, items, server, extra_args);
 
         log_command(logs, &cmd_to_string(&cmd));
 
-        match cmd.output() {
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
+        match execute_command(cmd, timeout_secs, cancel) {
+            CommandOutcome::Completed { stdout, stderr } => {
                 if !stdout.is_empty() {
                     log_block(logs, &stdout);
                 }
@@ -169,13 +215,35 @@ pub fn run_sync(
                     log_error(logs, &stderr);
                 }
             }
-            Err(e) => {
+            CommandOutcome::SpawnFailed(e) => {
                 log_error(logs, &format!("Failed to execute rsync: {}", e));
+            }
+            CommandOutcome::Cancelled => {
+                log_warn(logs, "Sync cancelled by user.");
+                report.cancelled = true;
+                break;
+            }
+            CommandOutcome::TimedOut {
+                timeout_secs: limit,
+            } => {
+                log_error(
+                    logs,
+                    &format!("rsync timed out after {} seconds on {}.", limit, server),
+                );
+                report.timed_out = true;
+                break;
             }
         }
     }
 
-    log_separator(logs, "Sync completed");
+    if report.is_completed() {
+        log_separator(logs, "Sync completed");
+    } else if report.cancelled {
+        log_separator(logs, "Sync cancelled");
+    } else {
+        log_separator(logs, "Sync timed out");
+    }
+    report
 }
 
 pub fn run_sync_all(
@@ -183,20 +251,26 @@ pub fn run_sync_all(
     servers: &[String],
     extra_args: &str,
     logs: &SharedLogs,
-) {
+    timeout_secs: u64,
+    cancel: &AtomicBool,
+) -> RunReport {
+    let mut report = RunReport::default();
     log_info(logs, "Starting full sync...");
 
     for server in servers {
+        if cancel.load(Ordering::SeqCst) {
+            log_warn(logs, "Full sync cancelled by user.");
+            report.cancelled = true;
+            break;
+        }
         log_separator(logs, &format!("Server: {}", server));
 
-        let mut cmd = build_sync_all_command(project, server, extra_args);
+        let cmd = build_sync_all_command(project, server, extra_args);
 
         log_command(logs, &cmd_to_string(&cmd));
 
-        match cmd.output() {
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
+        match execute_command(cmd, timeout_secs, cancel) {
+            CommandOutcome::Completed { stdout, stderr } => {
                 if !stdout.is_empty() {
                     log_block(logs, &stdout);
                 }
@@ -204,13 +278,35 @@ pub fn run_sync_all(
                     log_error(logs, &stderr);
                 }
             }
-            Err(e) => {
+            CommandOutcome::SpawnFailed(e) => {
                 log_error(logs, &format!("Failed to execute rsync: {}", e));
+            }
+            CommandOutcome::Cancelled => {
+                log_warn(logs, "Full sync cancelled by user.");
+                report.cancelled = true;
+                break;
+            }
+            CommandOutcome::TimedOut {
+                timeout_secs: limit,
+            } => {
+                log_error(
+                    logs,
+                    &format!("rsync timed out after {} seconds on {}.", limit, server),
+                );
+                report.timed_out = true;
+                break;
             }
         }
     }
 
-    log_separator(logs, "Full sync completed");
+    if report.is_completed() {
+        log_separator(logs, "Full sync completed");
+    } else if report.cancelled {
+        log_separator(logs, "Full sync cancelled");
+    } else {
+        log_separator(logs, "Full sync timed out");
+    }
+    report
 }
 
 pub fn run_diff(
@@ -372,6 +468,137 @@ fn log_block(logs: &SharedLogs, msg: &str) {
 fn log_separator(logs: &SharedLogs, msg: &str) {
     push_log(logs, msg);
     logger::info(msg);
+}
+
+fn log_warn(logs: &SharedLogs, msg: &str) {
+    push_log(logs, msg);
+    logger::warn(msg);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    Cancelled,
+    TimedOut,
+}
+
+#[derive(Debug)]
+enum CommandOutcome {
+    Completed { stdout: String, stderr: String },
+    Cancelled,
+    TimedOut { timeout_secs: u64 },
+    SpawnFailed(String),
+}
+
+/// Run a child process while draining its pipes and watching for a timeout or
+/// a user cancellation. On Unix the child is placed in its own process group
+/// so rsync's ssh children are terminated together with rsync.
+fn execute_command(mut cmd: Command, timeout_secs: u64, cancel: &AtomicBool) -> CommandOutcome {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return CommandOutcome::SpawnFailed(err.to_string()),
+    };
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let timeout_secs = if timeout_secs == 0 {
+        DEFAULT_TIMEOUT_SECS
+    } else {
+        timeout_secs
+    };
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut stop = None;
+    let mut wait_error = None;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            stop = Some(StopReason::Cancelled);
+            stop_child(&mut child);
+            break;
+        }
+        if Instant::now() >= deadline {
+            stop = Some(StopReason::TimedOut);
+            stop_child(&mut child);
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(err) => {
+                wait_error = Some(err.to_string());
+                stop_child(&mut child);
+                break;
+            }
+        }
+    }
+
+    let stdout = String::from_utf8_lossy(&stdout_handle.join().unwrap_or_default()).to_string();
+    let stderr = String::from_utf8_lossy(&stderr_handle.join().unwrap_or_default()).to_string();
+    if let Some(err) = wait_error {
+        return CommandOutcome::SpawnFailed(err);
+    }
+    match stop {
+        Some(StopReason::Cancelled) => CommandOutcome::Cancelled,
+        Some(StopReason::TimedOut) => CommandOutcome::TimedOut { timeout_secs },
+        None => CommandOutcome::Completed { stdout, stderr },
+    }
+}
+
+fn stop_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id() as i32;
+        if pgid > 0 {
+            // SAFETY: kill(2) with a negative pid targets the child's own
+            // process group, which was created with process_group(0).
+            unsafe {
+                libc::kill(-pgid, libc::SIGTERM);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        if pgid > 0 {
+            // SAFETY: same process group as above; force-kill if rsync ignored
+            // SIGTERM.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 fn push_log(logs: &SharedLogs, msg: &str) {
@@ -578,5 +805,57 @@ mod diff_tests {
 
         let empty_added = single_side_diff("empty.txt", "", true);
         assert!(DiffFile::parse(&empty_added).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    fn shell(script: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(script);
+        cmd
+    }
+
+    #[test]
+    fn command_captures_stdout_and_stderr() {
+        let outcome = execute_command(
+            shell("echo hello; echo err >&2"),
+            5,
+            &AtomicBool::new(false),
+        );
+        match outcome {
+            CommandOutcome::Completed { stdout, stderr } => {
+                assert_eq!(stdout.trim(), "hello");
+                assert_eq!(stderr.trim(), "err");
+            }
+            other => panic!("expected Completed, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn command_times_out() {
+        let start = Instant::now();
+        let outcome = execute_command(shell("sleep 5"), 1, &AtomicBool::new(false));
+        assert!(matches!(
+            outcome,
+            CommandOutcome::TimedOut { timeout_secs: 1 }
+        ));
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn command_can_be_cancelled_while_running() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        let outcome = execute_command(shell("sleep 5"), 30, cancel.as_ref());
+        assert!(matches!(outcome, CommandOutcome::Cancelled));
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 }

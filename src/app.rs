@@ -14,13 +14,14 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::config::{AppConfig, ProjectConfig, RsyncOptions};
+use crate::config::{AppConfig, DEFAULT_TIMEOUT_SECS, ProjectConfig, RsyncOptions};
 use crate::icons::AppIcon;
 use crate::logger;
 use crate::sync::{
     ChangeItem, ChangeOp, SharedLogs, preview_dry_run_command, preview_sync_all_command,
     preview_sync_selected_command, run_diff, run_dry_run, run_sync, run_sync_all,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 // ── App State ────────────────────────────────────────────────────
 
@@ -34,6 +35,7 @@ pub struct AppView {
     comparing: Arc<Mutex<bool>>,
     syncing_selected: Arc<Mutex<bool>>,
     syncing_all: Arc<Mutex<bool>>,
+    cancel_request: Arc<AtomicBool>,
     server_checks: Arc<Mutex<Vec<(String, bool)>>>,
     scan_generation: Arc<Mutex<u64>>,
     diff_generation: Arc<Mutex<u64>>,
@@ -45,6 +47,7 @@ pub struct AppView {
     diff_soft_wrap: bool,
     output_editor_state: Option<Entity<EditorState>>,
     bwlimit_input_state: Option<Entity<InputState>>,
+    timeout_input_state: Option<Entity<InputState>>,
     extra_args_input_state: Option<Entity<InputState>>,
     ignore_input_state: Option<Entity<TextareaState>>,
     options_subscriptions: Vec<Subscription>,
@@ -81,6 +84,7 @@ impl AppView {
             comparing: Arc::new(Mutex::new(false)),
             syncing_selected: Arc::new(Mutex::new(false)),
             syncing_all: Arc::new(Mutex::new(false)),
+            cancel_request: Arc::new(AtomicBool::new(false)),
             server_checks: Arc::new(Mutex::new(server_checks)),
             scan_generation: Arc::new(Mutex::new(0)),
             diff_generation: Arc::new(Mutex::new(0)),
@@ -92,6 +96,7 @@ impl AppView {
             diff_soft_wrap: true,
             output_editor_state: None,
             bwlimit_input_state: None,
+            timeout_input_state: None,
             extra_args_input_state: None,
             ignore_input_state: None,
             options_subscriptions: Vec::new(),
@@ -114,6 +119,7 @@ impl Render for AppView {
         let syncing_sel = *self.syncing_selected.lock().unwrap();
         let syncing_all = *self.syncing_all.lock().unwrap();
         let any_running = comparing || syncing_sel || syncing_all;
+        let cancel_requested = self.cancel_request.load(Ordering::SeqCst);
         let changes = self.changes.lock().unwrap();
         let diff_content = self.diff_content.lock().unwrap();
         let show_added = *self.show_added.lock().unwrap();
@@ -202,6 +208,22 @@ impl Render for AppView {
                 self.bwlimit_input_state = Some(state);
                 self.options_subscriptions.push(sub);
             }
+            if self.timeout_input_state.is_none() {
+                let timeout = options_project.timeout_secs.to_string();
+                let state = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("120")
+                        .default_value(timeout)
+                });
+                let sub = cx.subscribe(&state, |this, _state, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.commit_options_from_states(cx);
+                        cx.notify();
+                    }
+                });
+                self.timeout_input_state = Some(state);
+                self.options_subscriptions.push(sub);
+            }
             if self.extra_args_input_state.is_none() {
                 let extra = options_project.extra_args.clone();
                 let state = cx.new(|cx| {
@@ -236,6 +258,7 @@ impl Render for AppView {
             }
         } else {
             self.bwlimit_input_state = None;
+            self.timeout_input_state = None;
             self.extra_args_input_state = None;
             self.ignore_input_state = None;
             self.options_subscriptions.clear();
@@ -404,6 +427,7 @@ impl Render for AppView {
                         comparing,
                         syncing_sel,
                         syncing_all,
+                        cancel_requested,
                         options_count,
                     },
                     window,
@@ -469,6 +493,7 @@ struct ToolbarState {
     comparing: bool,
     syncing_sel: bool,
     syncing_all: bool,
+    cancel_requested: bool,
     options_count: usize,
 }
 
@@ -487,6 +512,7 @@ impl AppView {
             comparing,
             syncing_sel,
             syncing_all,
+            cancel_requested,
             options_count,
         } = state;
         let theme = cx.theme().clone();
@@ -543,6 +569,24 @@ impl AppView {
         if syncing_all {
             sync_all_btn = sync_all_btn.child(Spinner::new());
         }
+
+        let cancel_request = self.cancel_request.clone();
+        let cancel_entity = cx.entity().downgrade();
+        let cancel_handler = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            cancel_request.store(true, Ordering::SeqCst);
+            if let Some(entity) = cancel_entity.upgrade() {
+                entity.update(cx, |_, cx| cx.notify());
+            }
+        };
+        let cancel_btn = Button::new("cancel-run")
+            .label(if cancel_requested {
+                "Cancelling..."
+            } else {
+                "Cancel"
+            })
+            .danger()
+            .disabled(cancel_requested)
+            .on_click(cancel_handler);
 
         div()
             .h_flex()
@@ -604,6 +648,7 @@ impl AppView {
             .child(compare_btn)
             .child(sync_sel_btn)
             .child(sync_all_btn)
+            .when(any_running, move |d| d.child(cancel_btn))
             .child(
                 Button::new("theme-toggle")
                     .label(if is_dark { "☀" } else { "☾" })
@@ -746,6 +791,21 @@ impl AppView {
                             .child("Bandwidth limit (KB/s, empty = unlimited)"),
                     )
                     .child(Input::new(bwlimit_input).bordered(true).w_full()),
+            );
+        }
+
+        if let Some(timeout_input) = &self.timeout_input_state {
+            panel = panel.child(
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Timeout (seconds, default 120)"),
+                    )
+                    .child(Input::new(timeout_input).bordered(true).w_full()),
             );
         }
 
@@ -897,6 +957,7 @@ impl AppView {
         let config = self.config.clone();
         let server_checks = self.server_checks.clone();
         let scan_generation = self.scan_generation.clone();
+        let cancel_request = self.cancel_request.clone();
 
         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
             let project = selected_project.and_then(|i| config.projects.get(i).cloned());
@@ -920,6 +981,7 @@ impl AppView {
             }
 
             *comparing.lock().unwrap() = true;
+            cancel_request.store(false, Ordering::SeqCst);
             if let Some(entity) = entity.upgrade() {
                 entity.update(cx, |this, cx| {
                     this.reset_scan_state();
@@ -939,17 +1001,30 @@ impl AppView {
             let entity = entity.clone();
             let scan_generation = scan_generation.clone();
             let args = project.rsync.args();
+            let timeout_secs = project.rsync.timeout_secs;
             let project_name = project.name.clone();
+            let cancel_for_run = cancel_request.clone();
+            let cancel_task = cancel_request.clone();
 
             cx.spawn(async move |async_cx: &mut AsyncApp| {
-                let result = async_cx
+                let (result, report) = async_cx
                     .background_executor()
-                    .spawn(async move { run_dry_run(&project, &servers, &args, &logs) })
+                    .spawn(async move {
+                        run_dry_run(
+                            &project,
+                            &servers,
+                            &args,
+                            &logs,
+                            timeout_secs,
+                            cancel_for_run.as_ref(),
+                        )
+                    })
                     .await;
+                cancel_task.store(false, Ordering::SeqCst);
                 let count = result.len();
                 let still_current = *scan_generation.lock().unwrap() == scan_token;
                 *comparing.lock().unwrap() = false;
-                if still_current {
+                if still_current && report.is_completed() {
                     *changes.lock().unwrap() = result;
                     logger::info(&format!(
                         "Compare finished for \"{}\": {} change(s)",
@@ -962,9 +1037,16 @@ impl AppView {
                         });
                     }
                 } else {
+                    let reason = if report.cancelled {
+                        "cancelled"
+                    } else if report.timed_out {
+                        "timed out"
+                    } else {
+                        "state changed"
+                    };
                     logger::warn(&format!(
-                        "Compare result for \"{}\" discarded (state changed)",
-                        project_name
+                        "Compare result for \"{}\" discarded ({})",
+                        project_name, reason
                     ));
                     if let Some(entity) = entity.upgrade() {
                         async_cx.update_entity(&entity, |_, cx| cx.notify());
@@ -987,6 +1069,7 @@ impl AppView {
         let config = self.config.clone();
         let server_checks = self.server_checks.clone();
         let scan_generation = self.scan_generation.clone();
+        let cancel_request = self.cancel_request.clone();
 
         move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
             let project = selected_project.and_then(|i| config.projects.get(i).cloned());
@@ -1026,6 +1109,7 @@ impl AppView {
             let entity = entity.clone();
             let server_checks = server_checks.clone();
             let scan_generation = scan_generation.clone();
+            let cancel_request = cancel_request.clone();
 
             window.open_alert_dialog(cx, move |alert, _, _| {
                 let project = project.clone();
@@ -1037,6 +1121,7 @@ impl AppView {
                 let entity = entity.clone();
                 let server_checks = server_checks.clone();
                 let scan_generation = scan_generation.clone();
+                let cancel_request = cancel_request.clone();
 
                 alert
                     .title("Confirm Sync")
@@ -1057,6 +1142,7 @@ impl AppView {
                             .cloned()
                             .collect();
                         *syncing.lock().unwrap() = true;
+                        cancel_request.store(false, Ordering::SeqCst);
                         if let Some(entity) = entity.upgrade() {
                             entity.update(cx, |_, cx| cx.notify());
                         }
@@ -1068,19 +1154,30 @@ impl AppView {
                         let scan_token = *scan_generation.lock().unwrap();
                         let scan_generation_finish = scan_generation.clone();
                         if all_selected {
+                            let timeout_secs = project.rsync.timeout_secs;
+                            let cancel_for_run = cancel_request.clone();
+                            let cancel_task = cancel_request.clone();
                             cx.spawn(async move |async_cx: &mut AsyncApp| {
-                                async_cx
+                                let report = async_cx
                                     .background_executor()
                                     .spawn(async move {
-                                        run_sync_all(&project, &servers, &args, &logs);
+                                        run_sync_all(
+                                            &project,
+                                            &servers,
+                                            &args,
+                                            &logs,
+                                            timeout_secs,
+                                            cancel_for_run.as_ref(),
+                                        )
                                     })
                                     .await;
                                 *syncing.lock().unwrap() = false;
+                                cancel_task.store(false, Ordering::SeqCst);
                                 let still_current =
                                     *scan_generation_finish.lock().unwrap() == scan_token;
                                 if let Some(entity) = entity.upgrade() {
                                     async_cx.update_entity(&entity, |this, cx| {
-                                        if still_current {
+                                        if still_current && report.is_completed() {
                                             this.clear_comparison_results();
                                         }
                                         cx.notify();
@@ -1091,19 +1188,31 @@ impl AppView {
                         } else {
                             let selected_items = selected_items.clone();
                             let scan_generation_finish = scan_generation.clone();
+                            let timeout_secs = project.rsync.timeout_secs;
+                            let cancel_for_run = cancel_request.clone();
+                            let cancel_task = cancel_request.clone();
                             cx.spawn(async move |async_cx: &mut AsyncApp| {
-                                async_cx
+                                let report = async_cx
                                     .background_executor()
                                     .spawn(async move {
-                                        run_sync(&project, &selected_items, &servers, &args, &logs);
+                                        run_sync(
+                                            &project,
+                                            &selected_items,
+                                            &servers,
+                                            &args,
+                                            &logs,
+                                            timeout_secs,
+                                            cancel_for_run.as_ref(),
+                                        )
                                     })
                                     .await;
                                 *syncing.lock().unwrap() = false;
+                                cancel_task.store(false, Ordering::SeqCst);
                                 let still_current =
                                     *scan_generation_finish.lock().unwrap() == scan_token;
                                 if let Some(entity) = entity.upgrade() {
                                     async_cx.update_entity(&entity, |this, cx| {
-                                        if still_current {
+                                        if still_current && report.is_completed() {
                                             this.clear_comparison_results();
                                         }
                                         cx.notify();
@@ -1129,6 +1238,7 @@ impl AppView {
         let config = self.config.clone();
         let server_checks = self.server_checks.clone();
         let scan_generation = self.scan_generation.clone();
+        let cancel_request = self.cancel_request.clone();
 
         move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
             let project = selected_project.and_then(|i| config.projects.get(i).cloned());
@@ -1145,6 +1255,7 @@ impl AppView {
             let entity = entity.clone();
             let server_checks = server_checks.clone();
             let scan_generation = scan_generation.clone();
+            let cancel_request = cancel_request.clone();
 
             window.open_alert_dialog(cx, move |alert, _, _| {
                 let project = project.clone();
@@ -1155,6 +1266,7 @@ impl AppView {
                 let entity = entity.clone();
                 let server_checks = server_checks.clone();
                 let scan_generation = scan_generation.clone();
+                let cancel_request = cancel_request.clone();
 
                 alert
                     .title("Confirm Sync All")
@@ -1175,6 +1287,7 @@ impl AppView {
                             .cloned()
                             .collect();
                         *syncing.lock().unwrap() = true;
+                        cancel_request.store(false, Ordering::SeqCst);
                         if let Some(entity) = entity.upgrade() {
                             entity.update(cx, |_, cx| cx.notify());
                         }
@@ -1185,19 +1298,30 @@ impl AppView {
                         let args = args.clone();
                         let scan_token = *scan_generation.lock().unwrap();
                         let scan_generation_finish = scan_generation.clone();
+                        let timeout_secs = project.rsync.timeout_secs;
+                        let cancel_for_run = cancel_request.clone();
+                        let cancel_task = cancel_request.clone();
                         cx.spawn(async move |async_cx: &mut AsyncApp| {
-                            async_cx
+                            let report = async_cx
                                 .background_executor()
                                 .spawn(async move {
-                                    run_sync_all(&project, &servers, &args, &logs);
+                                    run_sync_all(
+                                        &project,
+                                        &servers,
+                                        &args,
+                                        &logs,
+                                        timeout_secs,
+                                        cancel_for_run.as_ref(),
+                                    )
                                 })
                                 .await;
                             *syncing.lock().unwrap() = false;
+                            cancel_task.store(false, Ordering::SeqCst);
                             let still_current =
                                 *scan_generation_finish.lock().unwrap() == scan_token;
                             if let Some(entity) = entity.upgrade() {
                                 async_cx.update_entity(&entity, |this, cx| {
-                                    if still_current {
+                                    if still_current && report.is_completed() {
                                         this.clear_comparison_results();
                                     }
                                     cx.notify();
@@ -2432,6 +2556,7 @@ impl AppView {
     fn close_options(&mut self) {
         self.options_open = false;
         self.bwlimit_input_state = None;
+        self.timeout_input_state = None;
         self.extra_args_input_state = None;
         self.ignore_input_state = None;
         self.options_subscriptions.clear();
@@ -2449,6 +2574,11 @@ impl AppView {
             .as_ref()
             .map(|s| s.read(cx).text().to_string())
             .unwrap_or_default();
+        let timeout_text = self
+            .timeout_input_state
+            .as_ref()
+            .map(|s| s.read(cx).text().to_string())
+            .unwrap_or_default();
         let extra_text = self
             .extra_args_input_state
             .as_ref()
@@ -2461,6 +2591,12 @@ impl AppView {
             .unwrap_or_default();
 
         let bwlimit = bw_text.trim().parse::<u32>().ok().filter(|v| *v > 0);
+        let timeout_secs = timeout_text
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_TIMEOUT_SECS);
         let extra_args = extra_text.trim().to_string();
         let ignore_files = parse_ignore_lines(&ignore_text);
 
@@ -2469,10 +2605,12 @@ impl AppView {
                 return;
             };
             let changed = project.rsync.bwlimit != bwlimit
+                || project.rsync.timeout_secs != timeout_secs
                 || project.rsync.extra_args != extra_args
                 || project.rsync.ignore_files != ignore_files;
             if changed {
                 project.rsync.bwlimit = bwlimit;
+                project.rsync.timeout_secs = timeout_secs;
                 project.rsync.extra_args = extra_args;
                 project.rsync.ignore_files = ignore_files;
             }
